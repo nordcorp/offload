@@ -17,22 +17,32 @@ declare module 'fastify' {
 }
 
 export async function buildApp() {
-  const app = Fastify({ logger: process.env.NODE_ENV !== 'test' });
+  // trustProxy: Caddy/Next.js rewrite forward the real client IP in X-Forwarded-For
+  const app = Fastify({ logger: process.env.NODE_ENV !== 'test', trustProxy: true });
 
   await app.register(cors, {
     origin: process.env.CORS_ORIGIN || 'http://localhost:3000',
     credentials: true,
   });
   await app.register(cookie, { secret: process.env.COOKIE_SECRET || 'dev-secret' });
-  await app.register(rateLimit, { max: 100, timeWindow: '1 minute' });
+  await app.register(rateLimit, {
+    max: 100,
+    timeWindow: '1 minute',
+    allowList: (req) => req.url === '/health',
+  });
   await app.register(prismaPlugin);
   await app.register(errorHandler);
 
   app.get('/health', async () => ({ status: 'ok' }));
 
-  const jwtSecret = new TextEncoder().encode(
-    process.env.JWT_SECRET || 'dev-secret-at-least-32-characters-long!!'
-  );
+  const devJwtFallback = 'dev-secret-at-least-32-characters-long!!';
+  if (
+    process.env.NODE_ENV === 'production' &&
+    (!process.env.JWT_SECRET || process.env.JWT_SECRET === devJwtFallback)
+  ) {
+    throw new Error('JWT_SECRET must be set to a unique secret in production');
+  }
+  const jwtSecret = new TextEncoder().encode(process.env.JWT_SECRET || devJwtFallback);
   app.decorate('authService', new AuthService(app.prisma, jwtSecret));
 
   await app.register(authRoutes);
