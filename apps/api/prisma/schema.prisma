@@ -80,4 +80,5 @@ model RefreshToken {
 
   @@index([token])
   @@index([userId])
+  @@index([expiresAt])
 }

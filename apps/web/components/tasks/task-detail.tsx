@@ -19,6 +19,7 @@ import {
 import type { Task, Tag, Project, UpdateTaskInput, Priority } from '@offload/shared';
 import { PRIORITY_COLORS, QUADRANT_LABELS } from '@offload/shared';
 import { cn } from '@/lib/utils';
+import { shouldRestoreDraftField } from '@/lib/task-draft-recovery';
 import { ProjectsContext } from '@/hooks/use-projects';
 
 export interface TaskDetailProps {
@@ -72,9 +73,23 @@ export function TaskDetail({
   const [description, setDescription] = useState(task?.description || '');
   const [isDeleting, setIsDeleting] = useState(false);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
+  // Errors are scoped to the task they occurred on so a stale failure cannot
+  // surface on a different task's panel.
+  const [actionError, setActionError] = useState<{ taskId: string; message: string } | null>(null);
+  // Always-current id of the task shown in this panel, so an in-flight save
+  // that fails later can tell whether its task is still active.
+  const activeTaskIdRef = useRef<string | null>(task?.id ?? null);
+  // Last server/optimistic values synced into the drafts, used to tell
+  // untouched fields apart from newer user edits.
+  const lastSyncedTaskRef = useRef<{ id: string; title: string; description: string } | null>(null);
 
   const projectsContext = useContext(ProjectsContext);
   const projects = availableProjects ?? projectsContext?.projects ?? [];
+
+  // A late failure for a task the user has moved on from must not replace an
+  // error they are already seeing on the active task.
+  const surfaceActionError = (taskId: string, message: string) =>
+    setActionError((current) => (current && current.taskId !== taskId ? current : { taskId, message }));
   const [isProjectMenuOpen, setIsProjectMenuOpen] = useState(false);
   const projectMenuRef = useRef<HTMLDivElement>(null);
 
@@ -102,23 +117,70 @@ export function TaskDetail({
     }
   };
 
-  // Sync state whenever active task changes
+  // Sync drafts when the active task changes, and for same-task updates of
+  // fields the user has not edited since the last sync (so server-side
+  // normalization still lands). Optimistic hook updates feed changed task
+  // props back into this panel; a draft that differs from the last synced
+  // value is a newer user edit and is preserved.
   useEffect(() => {
-    if (task) {
+    activeTaskIdRef.current = task?.id ?? null;
+    if (!task) {
+      lastSyncedTaskRef.current = null;
+      return;
+    }
+    const previous = lastSyncedTaskRef.current;
+    if (!previous || previous.id !== task.id) {
       setTitle(task.title);
       setDescription(task.description || '');
       setIsConfirmingDelete(false);
+    } else {
+      setTitle((current) => (current === previous.title ? task.title : current));
+      setDescription((current) => (current === previous.description ? task.description || '' : current));
     }
+    lastSyncedTaskRef.current = { id: task.id, title: task.title, description: task.description || '' };
   }, [task?.id, task?.title, task?.description]);
 
-  // Wrap onUpdate so a failed save cannot become an unhandled rejection, and
-  // revert local field edits so the UI matches the server.
+  // Wrap onUpdate so a failed or synchronously throwing save cannot become an
+  // unhandled rejection. On failure, roll back only the fields this save
+  // attempted, only while this task is still active and the draft is not a
+  // newer user edit, then surface the failure.
   const saveUpdate = (input: UpdateTaskInput) => {
     if (!task) return;
-    Promise.resolve(onUpdate?.(task.id, input)).catch(() => {
-      setTitle(task.title);
-      setDescription(task.description || '');
-    });
+    const savedTaskId = task.id;
+    const previousTitle = task.title;
+    const previousDescription = task.description || '';
+
+    Promise.resolve()
+      .then(() => onUpdate?.(savedTaskId, input))
+      .then(() => setActionError((current) => (current?.taskId === savedTaskId ? null : current)))
+      .catch(() => {
+        if (input.title !== undefined) {
+          const attemptedTitle = input.title;
+          setTitle((current) =>
+            shouldRestoreDraftField({
+              savedTaskId,
+              activeTaskId: activeTaskIdRef.current,
+              attemptedValue: attemptedTitle,
+              currentDraft: current,
+            })
+              ? previousTitle
+              : current
+          );
+        }
+        if (input.description !== undefined) {
+          setDescription((current) =>
+            shouldRestoreDraftField({
+              savedTaskId,
+              activeTaskId: activeTaskIdRef.current,
+              attemptedValue: input.description ?? '',
+              currentDraft: current,
+            })
+              ? previousDescription
+              : current
+          );
+        }
+        surfaceActionError(savedTaskId, 'Could not save changes. Please try again.');
+      });
   };
 
   // Handle ESC key to close panel
@@ -177,6 +239,9 @@ export function TaskDetail({
       return;
     }
     if (trimmed !== task.title) {
+      // Normalize the draft to the value being saved so a server-side trim
+      // cannot leave the field drifted from the server state.
+      setTitle(trimmed);
       saveUpdate({ title: trimmed });
     }
   };
@@ -192,6 +257,7 @@ export function TaskDetail({
     const trimmed = description.trim();
     const currentVal = task.description || '';
     if (trimmed !== currentVal) {
+      setDescription(trimmed);
       saveUpdate({ description: trimmed || null });
     }
   };
@@ -220,8 +286,14 @@ export function TaskDetail({
 
   // Tag toggle handler
   const handleTagClick = async (tag: Tag) => {
+    const savedTaskId = task.id;
     const isAssigned = task.tags?.some((t) => t.id === tag.id) ?? false;
-    await Promise.resolve(onToggleTag(task.id, tag, isAssigned)).catch(() => {});
+    try {
+      await Promise.resolve(onToggleTag(savedTaskId, tag, isAssigned));
+      setActionError((current) => (current?.taskId === savedTaskId ? null : current));
+    } catch {
+      surfaceActionError(savedTaskId, 'Could not update the tag. Please try again.');
+    }
   };
 
   // Delete handler
@@ -232,6 +304,7 @@ export function TaskDetail({
       onClose();
     } catch {
       setIsDeleting(false);
+      surfaceActionError(task.id, 'Could not delete the task. Please try again.');
     }
   };
 
@@ -301,6 +374,16 @@ export function TaskDetail({
             </button>
           </div>
         </div>
+
+        {/* Action Failure Banner */}
+        {actionError && actionError.taskId === task.id && (
+          <div
+            role="alert"
+            className="bg-red-50 border-b border-red-200 px-5 py-2.5 text-xs font-medium text-red-700 shrink-0"
+          >
+            {actionError.message}
+          </div>
+        )}
 
         {/* Delete Confirmation Banner */}
         {isConfirmingDelete && (

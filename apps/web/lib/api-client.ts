@@ -13,8 +13,42 @@ export type SessionEvent =
 
 type SessionListener = (event: SessionEvent) => void;
 
+// Refreshes are cookie-based, so concurrent tabs can consume each other's
+// refresh token. Where the Web Locks API is available, every refresh runs
+// under a shared lock: the winning tab's Set-Cookie has updated the shared
+// cookie jar before this tab's request is even sent. Where locks are
+// unavailable, one bounded retry after a denial recovers the rotated cookie
+// from the jar before the denial is treated as session loss. No session
+// material is ever broadcast between tabs.
+const REFRESH_LOCK_NAME = 'offload-auth-refresh';
+const REFRESH_RECOVERY_DELAY_MS = 400;
+
 let refreshPromise: Promise<RefreshSession | null> | null = null;
 const sessionListeners = new Set<SessionListener>();
+
+function hasWebLocks(): boolean {
+  return typeof navigator !== 'undefined' && Boolean(navigator.locks);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function fetchRefreshResponse(): Promise<Response> {
+  return fetch('/api/auth/refresh', {
+    method: 'POST',
+    credentials: 'include',
+  });
+}
+
+// Async so the lock result (typed Promise<Promise<Response>> by lib.dom's
+// callback signature) flattens to Promise<Response>.
+async function runUnderRefreshLock(run: () => Promise<Response>): Promise<Response> {
+  if (hasWebLocks()) {
+    return navigator.locks.request(REFRESH_LOCK_NAME, () => run());
+  }
+  return run();
+}
 
 export class ApiErrorResponse extends Error {
   status: number;
@@ -79,10 +113,20 @@ async function toApiError(response: Response): Promise<ApiErrorResponse> {
 }
 
 async function performRefresh(): Promise<RefreshSession | null> {
-  const response = await fetch('/api/auth/refresh', {
-    method: 'POST',
-    credentials: 'include',
-  });
+  let response = await runUnderRefreshLock(fetchRefreshResponse);
+
+  if (
+    (response.status === 401 || response.status === 403) &&
+    !hasWebLocks()
+  ) {
+    // Denial is expected when a concurrent tab rotated the token first and
+    // this tab's request carried the consumed cookie. Retry exactly once after
+    // a bounded delay; the winning tab's Set-Cookie has updated the shared jar
+    // by then. With Web Locks the request was already serialized, so a denial
+    // here is definitive and is not retried.
+    await delay(REFRESH_RECOVERY_DELAY_MS);
+    response = await fetchRefreshResponse();
+  }
 
   if (response.status === 401 || response.status === 403) {
     loseSession();

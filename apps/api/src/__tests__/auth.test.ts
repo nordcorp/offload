@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 import { buildApp } from '../index.js';
-import { AuthService } from '../services/auth.service.js';
+import { AuthService, EXPIRED_TOKEN_CLEANUP_INTERVAL_MS } from '../services/auth.service.js';
 import type { FastifyInstance } from 'fastify';
 import type { PrismaClient } from '@prisma/client';
 
@@ -218,18 +218,25 @@ describe('POST /api/auth/logout', () => {
 });
 
 describe('AuthService.refresh rotation', () => {
-  // Simulates two tabs refreshing with the same token: the second deleteMany
-  // finds the row already consumed by the first and must degrade to 401.
+  function storedToken() {
+    return {
+      id: 'tok-1',
+      userId: 'user-1',
+      expiresAt: new Date(Date.now() + 60_000),
+      user: { id: 'user-1', email: 'r@test.com', name: 'R', createdAt: new Date() },
+    };
+  }
+
+  // Simulates two tabs refreshing with the same token: the second transaction's
+  // conditional delete finds the row already consumed by the first, so rotation
+  // must degrade to 401 instead of issuing a second replacement.
   it('returns 401 when the token was concurrently consumed', async () => {
     const service = new AuthService(
       {
+        $transaction: async (fn: (tx: unknown) => Promise<unknown>) =>
+          fn({ refreshToken: { deleteMany: async () => ({ count: 0 }) } }),
         refreshToken: {
-          findUnique: async () => ({
-            id: 'tok-1',
-            userId: 'user-1',
-            expiresAt: new Date(Date.now() + 60_000),
-            user: { id: 'user-1', email: 'r@test.com', name: 'R', createdAt: new Date() },
-          }),
+          findUnique: async () => storedToken(),
           deleteMany: async () => ({ count: 0 }),
         },
       } as unknown as PrismaClient,
@@ -237,10 +244,137 @@ describe('AuthService.refresh rotation', () => {
     );
     await expect(service.refresh('tok-1')).rejects.toMatchObject({ statusCode: 401 });
   });
+
+  it('consumes and issues the replacement inside one transaction', async () => {
+    const operations: string[] = [];
+    const service = new AuthService(
+      {
+        $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+          operations.push('transaction:begin');
+          const result = await fn({
+            refreshToken: {
+              deleteMany: async () => {
+                operations.push('transaction:deleteMany');
+                return { count: 1 };
+              },
+              create: async () => {
+                operations.push('transaction:create');
+                return {};
+              },
+            },
+          });
+          operations.push('transaction:commit');
+          return result;
+        },
+        refreshToken: {
+          findUnique: async () => {
+            operations.push('findUnique');
+            return storedToken();
+          },
+          deleteMany: async () => {
+            operations.push('cleanup');
+            return { count: 0 };
+          },
+        },
+      } as unknown as PrismaClient,
+      new TextEncoder().encode('test-secret-at-least-32-characters-long!!'),
+    );
+
+    const result = await service.refresh('tok-1');
+
+    expect(result.refreshToken).toHaveLength(128);
+    expect(operations).toEqual([
+      'findUnique',
+      'cleanup',
+      'transaction:begin',
+      'transaction:deleteMany',
+      'transaction:create',
+      'transaction:commit',
+    ]);
+  });
+});
+
+describe('AuthService.refresh transaction rollback', () => {
+  async function register(email: string) {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      payload: { email, password: 'password123', name: 'Rollback User' },
+    });
+    return {
+      userId: response.json().user.id as string,
+      refreshToken: response.cookies.find(cookie => cookie.name === 'refreshToken')!.value,
+    };
+  }
+
+  it('keeps the original token when issuing the replacement fails at the database', async () => {
+    const session = await register('rollback@test.com');
+    // Force the replacement INSERT to fail at the database level with a probe
+    // trigger (a REVOKE cannot: the connecting role owns the table, and owner
+    // privileges are implicit). The interactive transaction must roll the
+    // consumption back instead of destroying the session.
+    await app.prisma.$executeRawUnsafe(
+      `CREATE FUNCTION probe_block_refresh_insert() RETURNS trigger AS $fn$
+       BEGIN
+         RAISE EXCEPTION 'probe: refresh insert blocked';
+       END
+       $fn$ LANGUAGE plpgsql`,
+    );
+    await app.prisma.$executeRawUnsafe(
+      `CREATE TRIGGER probe_refresh_insert BEFORE INSERT ON "RefreshToken"
+       FOR EACH ROW EXECUTE FUNCTION probe_block_refresh_insert()`,
+    );
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/auth/refresh',
+        cookies: { refreshToken: session.refreshToken },
+      });
+      expect(res.statusCode).toBe(500);
+    } finally {
+      await app.prisma.$executeRawUnsafe('DROP TRIGGER probe_refresh_insert ON "RefreshToken"');
+      await app.prisma.$executeRawUnsafe('DROP FUNCTION probe_block_refresh_insert()');
+    }
+
+    const original = await app.prisma.refreshToken.findUnique({
+      where: { token: session.refreshToken },
+    });
+    expect(original).not.toBeNull();
+
+    // The rolled-back token still rotates the session normally.
+    const retry = await app.inject({
+      method: 'POST',
+      url: '/api/auth/refresh',
+      cookies: { refreshToken: session.refreshToken },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().accessToken).toBeDefined();
+  });
+
+  it('rotates with a single winner under concurrent refresh', async () => {
+    const session = await register('concurrent@test.com');
+    const [first, second] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/auth/refresh',
+        cookies: { refreshToken: session.refreshToken },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/auth/refresh',
+        cookies: { refreshToken: session.refreshToken },
+      }),
+    ]);
+
+    expect([first.statusCode, second.statusCode].sort()).toEqual([200, 401]);
+    const tokens = await app.prisma.refreshToken.findMany({ where: { userId: session.userId } });
+    expect(tokens).toHaveLength(1);
+    expect(tokens[0].token).not.toBe(session.refreshToken);
+  });
 });
 
 describe('refresh token cleanup', () => {
-  it('removes expired tokens when new tokens are issued', async () => {
+  it('removes expired tokens', async () => {
     const reg = await app.inject({
       method: 'POST',
       url: '/api/auth/register',
@@ -253,12 +387,50 @@ describe('refresh token cleanup', () => {
         expiresAt: new Date(Date.now() - 1000),
       },
     });
-    await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { email: 'cleanup@test.com', password: 'password123' },
-    });
+    // A fresh instance has no recent cleanup, so running it explicitly deletes
+    // the expired row; the app instance schedules the same work off the
+    // issuance path and rate-limits it to the configured interval.
+    const service = new AuthService(
+      app.prisma,
+      new TextEncoder().encode('test-secret-at-least-32-characters-long!!'),
+    );
+    await service.cleanupExpiredTokens();
+
     const expired = await app.prisma.refreshToken.findUnique({ where: { token: 'expired-token' } });
     expect(expired).toBeNull();
+  });
+
+  it('rate-limits cleanup and never blocks token issuance', async () => {
+    vi.useFakeTimers();
+    try {
+      let cleanupCalls = 0;
+      const service = new AuthService(
+        {
+          refreshToken: {
+            // Never settles: issuance must not wait for cleanup to finish.
+            deleteMany: () => {
+              cleanupCalls += 1;
+              return new Promise(() => {});
+            },
+            create: async () => ({}),
+          },
+        } as unknown as PrismaClient,
+        new TextEncoder().encode('test-secret-at-least-32-characters-long!!'),
+      );
+
+      const tokens = await service.generateTokens('user-1');
+      expect(tokens.accessToken).toBeDefined();
+      expect(tokens.refreshToken).toHaveLength(128);
+      expect(cleanupCalls).toBe(1);
+
+      await service.generateTokens('user-2');
+      expect(cleanupCalls).toBe(1); // within the interval: skipped
+
+      vi.setSystemTime(Date.now() + EXPIRED_TOKEN_CLEANUP_INTERVAL_MS + 1000);
+      await service.generateTokens('user-3');
+      expect(cleanupCalls).toBe(2); // interval elapsed: runs again
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -76,6 +76,36 @@ docker compose --env-file .env.production up -d
 
 ---
 
+## Reverse Proxy Trust
+
+The API rate limiter keys requests by client IP, so it must know which
+forwarding headers it may trust.
+
+**Shipped topology: Caddy → Next.js → API.** Caddy is the only public ingress
+and replaces client-supplied `X-Forwarded-For` with the real client IP; the
+Next.js rewrite forwards that single sanitized entry to the API. The API
+container is not published to the host and is reachable only from the web
+container on the isolated `backend` Docker network.
+
+The API defaults to **trusting no proxy headers**: the rate-limit identity is
+the direct peer address. That is correct for the supported local development
+path (API reached directly on `localhost:3001`) and for any deployment that
+exposes the API without a proxy.
+
+Trust is opt-in and explicit via `TRUST_PROXY` on the API service:
+
+| Value | Behavior |
+|---|---|
+| unset / `false` (default) | Ignore `X-Forwarded-For`; identity = direct peer |
+| `uniquelocal` (Compose default) | Trust the built-in private-range alias (Docker pool, host LAN, VPN ranges) as proxy hop(s); identity = the client IP Caddy recorded. Assumes only configured internal ingress can reach the API |
+| comma-separated IP/CIDR list (e.g. `10.0.0.5`, `172.16.0.0/12`) | Trust exactly those proxy addresses/ranges — use for custom network topologies |
+| `true` | Trust every hop — **only** safe when nothing but your own proxy chain can reach the API and the ingress rewrites `X-Forwarded-For` |
+
+Numeric hop counts are rejected at startup: Fastify 5 fails closed on them,
+which would silently disable proxy trust.
+
+---
+
 ## Local Testing (without domain)
 
 To run a quick instance locally on `http://localhost`:
@@ -89,7 +119,11 @@ To run a quick instance locally on `http://localhost`:
    APP_DOMAIN=localhost
    CORS_ORIGIN=http://localhost
    COOKIE_SECURE=false
+   JWT_SECRET=<output of: openssl rand -base64 32>
+   COOKIE_SECRET=<output of: openssl rand -base64 32>
    ```
+   The API refuses to start in production with a placeholder or missing
+   `JWT_SECRET`, or one shorter than 32 characters — generate real values.
 3. Start stack:
    ```bash
    docker compose --env-file .env.production up -d

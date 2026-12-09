@@ -43,6 +43,14 @@ services:
       COOKIE_SECRET: ${COOKIE_SECRET:?Set COOKIE_SECRET in .env.production}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       CORS_ORIGIN: ${CORS_ORIGIN:-https://${APP_DOMAIN:?Set APP_DOMAIN in .env.production}}
+      # The API is reachable only from the web container on the isolated backend
+      # network, and Caddy (sole ingress) replaces client-supplied
+      # X-Forwarded-For with the real client IP, so trusting the private address
+      # ranges (built-in alias: Docker pool, host LAN, VPN) recovers real client
+      # identity for rate limiting. This assumes only configured internal ingress
+      # can reach the API; set a precise IP/CIDR allowlist for custom topologies.
+      # See README "Reverse proxy trust".
+      TRUST_PROXY: ${TRUST_PROXY:-uniquelocal}
     depends_on:
       migrate:
         condition: service_completed_successfully
