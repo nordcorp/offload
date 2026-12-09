@@ -98,7 +98,7 @@ export function TaskDetail({
   const handleProjectChange = (targetProjectId: string | null) => {
     setIsProjectMenuOpen(false);
     if (task && task.projectId !== targetProjectId) {
-      onUpdate?.(task.id, { projectId: targetProjectId });
+      saveUpdate({ projectId: targetProjectId });
     }
   };
 
@@ -110,6 +110,16 @@ export function TaskDetail({
       setIsConfirmingDelete(false);
     }
   }, [task?.id, task?.title, task?.description]);
+
+  // Wrap onUpdate so a failed save cannot become an unhandled rejection, and
+  // revert local field edits so the UI matches the server.
+  const saveUpdate = (input: UpdateTaskInput) => {
+    if (!task) return;
+    Promise.resolve(onUpdate?.(task.id, input)).catch(() => {
+      setTitle(task.title);
+      setDescription(task.description || '');
+    });
+  };
 
   // Handle ESC key to close panel
   useEffect(() => {
@@ -167,7 +177,7 @@ export function TaskDetail({
       return;
     }
     if (trimmed !== task.title) {
-      onUpdate?.(task.id, { title: trimmed });
+      saveUpdate({ title: trimmed });
     }
   };
 
@@ -182,36 +192,36 @@ export function TaskDetail({
     const trimmed = description.trim();
     const currentVal = task.description || '';
     if (trimmed !== currentVal) {
-      onUpdate?.(task.id, { description: trimmed || null });
+      saveUpdate({ description: trimmed || null });
     }
   };
 
   // Priority change handler
   const handlePriorityChange = (newPriority: Priority) => {
     if (task.priority !== newPriority) {
-      onUpdate?.(task.id, { priority: newPriority });
+      saveUpdate({ priority: newPriority });
     }
   };
 
   // Urgent toggle
   const handleToggleUrgent = () => {
-    onUpdate?.(task.id, { urgent: !task.urgent });
+    saveUpdate({ urgent: !task.urgent });
   };
 
   // Important toggle
   const handleToggleImportant = () => {
-    onUpdate?.(task.id, { important: !task.important });
+    saveUpdate({ important: !task.important });
   };
 
   // Completion toggle
   const handleToggleCompletion = () => {
-    onUpdate?.(task.id, { completed: !task.completed });
+    saveUpdate({ completed: !task.completed });
   };
 
   // Tag toggle handler
   const handleTagClick = async (tag: Tag) => {
     const isAssigned = task.tags?.some((t) => t.id === tag.id) ?? false;
-    await onToggleTag(task.id, tag, isAssigned);
+    await Promise.resolve(onToggleTag(task.id, tag, isAssigned)).catch(() => {});
   };
 
   // Delete handler

@@ -238,3 +238,27 @@ describe('AuthService.refresh rotation', () => {
     await expect(service.refresh('tok-1')).rejects.toMatchObject({ statusCode: 401 });
   });
 });
+
+describe('refresh token cleanup', () => {
+  it('removes expired tokens when new tokens are issued', async () => {
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      payload: { email: 'cleanup@test.com', password: 'password123', name: 'Cleanup' },
+    });
+    await app.prisma.refreshToken.create({
+      data: {
+        token: 'expired-token',
+        userId: reg.json().user.id,
+        expiresAt: new Date(Date.now() - 1000),
+      },
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'cleanup@test.com', password: 'password123' },
+    });
+    const expired = await app.prisma.refreshToken.findUnique({ where: { token: 'expired-token' } });
+    expect(expired).toBeNull();
+  });
+});

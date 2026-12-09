@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import { Folder, Loader2, ArrowUpDown, ChevronDown } from 'lucide-react';
 import type { Tag, UpdateTaskInput } from '@offload/shared';
 import { useAuth } from '@/lib/auth-context';
@@ -28,7 +28,8 @@ export default function ProjectPage() {
         ? params.id[0]
         : '';
 
-  const { projects, isLoading: isProjectsLoading } = useProjects();
+  const router = useRouter();
+  const { projects, isLoading: isProjectsLoading, error: projectsError } = useProjects();
   const {
     tasks,
     addTask,
@@ -52,6 +53,14 @@ export default function ProjectPage() {
     const stored = getStoredProjectTaskSortMode(storageKey);
     setSortMode(stored);
   }, [storageKey]);
+
+  // Redirect when the project was deleted or does not exist (mirrors matrix page cleanup)
+  useEffect(() => {
+    if (isProjectsLoading || projectsError || !projectId) return;
+    if (!projects.some((p) => p.id === projectId)) {
+      router.replace('/inbox');
+    }
+  }, [isProjectsLoading, projectsError, projectId, projects, router]);
 
   const handleSortChange = (mode: ProjectTaskSortMode) => {
     setSortMode(mode);
