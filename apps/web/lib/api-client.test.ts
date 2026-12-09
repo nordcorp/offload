@@ -36,7 +36,11 @@ describe('API client session lifecycle', () => {
   });
 
   it.each([401, 403])('clears and publishes session loss when refresh returns %s', async status => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ error: 'Unauthorized' }, status)));
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ error: 'Unauthorized' }, status));
+    vi.stubGlobal('fetch', fetchMock);
+    // Simulate an environment without Web Locks: a denial is retried exactly
+    // once before it is treated as session loss.
+    vi.stubGlobal('navigator', {});
     const client = await import('./api-client');
     const events: SessionEvent[] = [];
     client.setAccessToken('old-token');
@@ -44,6 +48,67 @@ describe('API client session lifecycle', () => {
 
     await expect(client.refreshSession()).resolves.toBeNull();
 
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(client.getAccessToken()).toBeNull();
+    expect(events).toEqual([{ type: 'lost' }]);
+  });
+
+  it('recovers after a bounded retry when a concurrent tab rotated the cookie', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'Unauthorized' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ accessToken: 'rotated-token', user }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('navigator', {});
+    const client = await import('./api-client');
+    const events: SessionEvent[] = [];
+    client.setAccessToken('old-token');
+    client.subscribeSession(event => events.push(event));
+
+    const session = await client.refreshSession();
+
+    expect(session?.accessToken).toBe('rotated-token');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(client.getAccessToken()).toBe('rotated-token');
+    expect(events.map(event => event.type)).toEqual(['updated']);
+  });
+
+  it('runs the refresh under a Web Lock when available', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ accessToken: 'locked-token', user }));
+    vi.stubGlobal('fetch', fetchMock);
+    const lockNames: string[] = [];
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: vi.fn(async (name: string, callback: () => Promise<Response>) => {
+          lockNames.push(name);
+          return callback();
+        }),
+      },
+    });
+    const client = await import('./api-client');
+
+    const session = await client.refreshSession();
+
+    expect(session?.accessToken).toBe('locked-token');
+    expect(lockNames).toEqual(['offload-auth-refresh']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a denial under Web Locks as definitive without retrying', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ error: 'Unauthorized' }, 401));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('navigator', {
+      locks: { request: (_name: string, callback: () => Promise<Response>) => callback() },
+    });
+    const client = await import('./api-client');
+    const events: SessionEvent[] = [];
+    client.setAccessToken('old-token');
+    client.subscribeSession(event => events.push(event));
+
+    await expect(client.refreshSession()).resolves.toBeNull();
+
+    // The request was already serialized by the lock, so a denial here is not
+    // a lost rotation race and must not be retried.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(client.getAccessToken()).toBeNull();
     expect(events).toEqual([{ type: 'lost' }]);
   });

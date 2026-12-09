@@ -213,11 +213,10 @@ export function Sidebar({ onNavigate, className }: SidebarProps) {
     e.preventDefault();
     e.stopPropagation();
 
-    const taskCount = projects.find((p) => p.id === id)?._count?.tasks ?? 0;
+    // The badge counter is active-only, but deletion cascades to every task in
+    // the project, so always warn about all tasks including completed ones.
     const message =
-      taskCount > 0
-        ? `Delete this project? This will also delete ${taskCount} task${taskCount === 1 ? '' : 's'} inside it.`
-        : 'Are you sure you want to delete this project?';
+      'Delete this project? This will also permanently delete all tasks inside it, including completed tasks.';
     if (!confirm(message)) {
       return;
     }

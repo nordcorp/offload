@@ -85,20 +85,23 @@ export default function ProjectPage() {
     }
   };
 
+  // Keep the selection until a move succeeds: on failure the task is rolled
+  // back into this list and the detail panel reopens with the save error shown.
+  // Clear functionally — the user can open another task while the move is in
+  // flight, and that selection must survive.
   const handleUpdateTask = async (id: string, input: UpdateTaskInput) => {
+    const result = await updateTask(id, input);
     if (input.projectId !== undefined && input.projectId !== projectId) {
-      if (selectedTaskId === id) {
-        setSelectedTaskId(null);
-      }
+      setSelectedTaskId((current) => (current === id ? null : current));
     }
-    return updateTask(id, input);
+    return result;
   };
 
   const handleMoveTask = async (taskId: string, targetProjectId: string | null) => {
-    if (selectedTaskId === taskId && targetProjectId !== projectId) {
-      setSelectedTaskId(null);
-    }
     await updateTask(taskId, { projectId: targetProjectId });
+    if (targetProjectId !== projectId) {
+      setSelectedTaskId((current) => (current === taskId ? null : current));
+    }
   };
 
   if (isProjectsLoading && !project) {
