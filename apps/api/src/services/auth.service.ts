@@ -40,7 +40,11 @@ export class AuthService {
     if (!stored || stored.expiresAt < new Date()) {
       throw Object.assign(new Error('Invalid refresh token'), { statusCode: 401 });
     }
-    await this.prisma.refreshToken.delete({ where: { id: stored.id } });
+    // deleteMany+count tolerates a concurrent refresh consuming the same token
+    const { count } = await this.prisma.refreshToken.deleteMany({ where: { id: stored.id } });
+    if (count === 0) {
+      throw Object.assign(new Error('Invalid refresh token'), { statusCode: 401 });
+    }
     const tokens = await this.generateTokens(stored.userId);
     return { user: this.sanitizeUser(stored.user), ...tokens };
   }

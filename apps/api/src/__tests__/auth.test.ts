@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { buildApp } from '../index.js';
+import { AuthService } from '../services/auth.service.js';
 import type { FastifyInstance } from 'fastify';
+import type { PrismaClient } from '@prisma/client';
 
 let app: FastifyInstance;
 
@@ -212,5 +214,27 @@ describe('POST /api/auth/logout', () => {
       cookies: { refreshToken: cookie!.value },
     });
     expect(res.statusCode).toBe(204);
+  });
+});
+
+describe('AuthService.refresh rotation', () => {
+  // Simulates two tabs refreshing with the same token: the second deleteMany
+  // finds the row already consumed by the first and must degrade to 401.
+  it('returns 401 when the token was concurrently consumed', async () => {
+    const service = new AuthService(
+      {
+        refreshToken: {
+          findUnique: async () => ({
+            id: 'tok-1',
+            userId: 'user-1',
+            expiresAt: new Date(Date.now() + 60_000),
+            user: { id: 'user-1', email: 'r@test.com', name: 'R', createdAt: new Date() },
+          }),
+          deleteMany: async () => ({ count: 0 }),
+        },
+      } as unknown as PrismaClient,
+      new TextEncoder().encode('test-secret-at-least-32-characters-long!!'),
+    );
+    await expect(service.refresh('tok-1')).rejects.toMatchObject({ statusCode: 401 });
   });
 });

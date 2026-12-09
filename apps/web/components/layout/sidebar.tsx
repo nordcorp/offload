@@ -213,7 +213,12 @@ export function Sidebar({ onNavigate, className }: SidebarProps) {
     e.preventDefault();
     e.stopPropagation();
 
-    if (!confirm('Are you sure you want to delete this project?')) {
+    const taskCount = projects.find((p) => p.id === id)?._count?.tasks ?? 0;
+    const message =
+      taskCount > 0
+        ? `Delete this project? This will also delete ${taskCount} task${taskCount === 1 ? '' : 's'} inside it.`
+        : 'Are you sure you want to delete this project?';
+    if (!confirm(message)) {
       return;
     }
 
