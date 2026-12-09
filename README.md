@@ -99,10 +99,9 @@ Trust is opt-in and explicit via `TRUST_PROXY` on the API service:
 | unset / `false` (default) | Ignore `X-Forwarded-For`; identity = direct peer |
 | `uniquelocal` (Compose default) | Trust the built-in private-range alias (Docker pool, host LAN, VPN ranges) as proxy hop(s); identity = the client IP Caddy recorded. Assumes only configured internal ingress can reach the API |
 | comma-separated IP/CIDR list (e.g. `10.0.0.5`, `172.16.0.0/12`) | Trust exactly those proxy addresses/ranges — use for custom network topologies |
-| `true` | Trust every hop — **only** safe when nothing but your own proxy chain can reach the API and the ingress rewrites `X-Forwarded-For` |
 
-Numeric hop counts are rejected at startup: Fastify 5 fails closed on them,
-which would silently disable proxy trust.
+Unrestricted `true` and numeric hop counts are rejected at startup: trust is
+always bounded to explicit addresses or ranges.
 
 ---
 

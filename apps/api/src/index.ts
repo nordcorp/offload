@@ -18,14 +18,15 @@ declare module 'fastify' {
 
 const DEV_JWT_FALLBACK = 'dev-secret-at-least-32-characters-long!!';
 const MIN_SECRET_LENGTH = 32;
-// The dev fallback and the values shipped in .env.example / .env.production.example
-// must never be accepted in production, even when they are long enough.
+// The dev fallback, the values shipped in .env.example / .env.production.example,
+// and documentation samples (e.g. the README quick start) must never be accepted
+// in production, even when they are long enough.
 const PLACEHOLDER_SECRETS = new Set([
   DEV_JWT_FALLBACK,
   'change-me-in-production-at-least-32-chars-long',
   'replace-with-at-least-32-random-characters',
 ]);
-const PLACEHOLDER_PREFIX = /^(change-me|replace-with)/i;
+const PLACEHOLDER_PREFIX = /^(change-me|replace-with|generate-at-least)/i;
 
 /**
  * Resolve the Fastify trustProxy setting from TRUST_PROXY.
@@ -34,23 +35,25 @@ const PLACEHOLDER_PREFIX = /^(change-me|replace-with)/i;
  * headers, so the rate-limit identity is the direct peer address. That is
  * correct for the supported localhost/dev path and for direct API exposure.
  *
- * "true" trusts every hop and is only safe when nothing but the operator's own
- * proxy chain can reach the API and the ingress rewrites client-supplied
- * X-Forwarded-For (the shipped Caddy → Next.js → API topology qualifies).
- *
- * Any other value is a comma-separated IP/CIDR allowlist of trusted proxies,
- * e.g. the Docker private pool when the API is only reachable from an internal
+ * Any other value is a comma-separated IP/CIDR allowlist of trusted proxies
+ * (the built-in private-range alias "uniquelocal" is supported), e.g. the
+ * Docker private pool when the API is only reachable from an internal
  * reverse-proxy container. Trust assumes only configured internal ingress can
- * reach the API. Numeric hop counts are rejected: Fastify 5 fails closed on
- * them, which would silently disable proxy trust.
+ * reach the API. Unrestricted "true" is rejected, as are numeric hop counts:
+ * Fastify 5 fails closed on the latter, which would silently disable proxy
+ * trust.
  */
 function resolveTrustProxy(env: NodeJS.ProcessEnv = process.env): boolean | string {
   const raw = env.TRUST_PROXY?.trim() ?? '';
   if (raw === '' || raw === 'false') return false;
-  if (raw === 'true') return true;
+  if (raw === 'true') {
+    throw new Error(
+      'TRUST_PROXY=true (unrestricted trust of every hop) is not supported; use the built-in private-range alias or a comma-separated IP/CIDR allowlist',
+    );
+  }
   if (/^\d+$/.test(raw)) {
     throw new Error(
-      'TRUST_PROXY numeric hop counts are not supported by Fastify 5 (it fails closed); use "false", "true", or a comma-separated IP/CIDR allowlist',
+      'TRUST_PROXY numeric hop counts are not supported by Fastify 5 (it fails closed); use the built-in private-range alias or a comma-separated IP/CIDR allowlist',
     );
   }
   return raw;

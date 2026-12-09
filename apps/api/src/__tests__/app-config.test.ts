@@ -18,6 +18,7 @@ describe('production startup secret validation', () => {
     ['the hard-coded dev fallback', 'dev-secret-at-least-32-characters-long!!'],
     ['the .env.example placeholder', 'change-me-in-production-at-least-32-chars-long'],
     ['the .env.production.example placeholder', 'replace-with-at-least-32-random-characters'],
+    ['the README quick-start sample', 'generate-at-least-32-random-characters'],
     ['a slightly edited placeholder', 'change-me-in-production-at-least-32-chars-long!!'],
     ['a too-short value', 'short-secret'],
   ])('rejects buildApp in production when JWT_SECRET is %s', async (_name, secret) => {
@@ -51,6 +52,13 @@ describe('production startup secret validation', () => {
 });
 
 describe('TRUST_PROXY configuration', () => {
+  it('rejects the unrestricted true mode', async () => {
+    vi.stubEnv('TRUST_PROXY', 'true');
+    vi.stubEnv('DATABASE_URL', UNREACHABLE_DATABASE_URL);
+
+    await expect(buildApp()).rejects.toThrow(/unrestricted trust of every hop/);
+  });
+
   it('rejects numeric hop counts instead of silently failing closed', async () => {
     vi.stubEnv('TRUST_PROXY', '1');
     vi.stubEnv('DATABASE_URL', UNREACHABLE_DATABASE_URL);
